@@ -1,0 +1,270 @@
+package com.teamrizz.campuswhellie
+
+import android.os.SystemClock
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONException
+import org.json.JSONObject
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+
+/** One message of the shared conversation memory. role = "user" or "assistant". */
+data class Turn(val role: String, val text: String)
+
+data class AiReply(
+    val say: String,
+    val display: Boolean,
+    val action: String,
+    val durationMs: Int,
+    val speed: Int,
+    val emotion: String,
+    val gazeX: Float,
+    val gazeY: Float,
+    val lang: String,
+    val raw: String,
+    val provider: String,
+)
+
+class ProviderException(val code: Int, message: String, val retryAfterSec: Int? = null) : IOException(message)
+
+const val SYSTEM_PROMPT = """You are CampusWhellie, a friendly campus-monitoring robot built by Team Rizz. You are a small 4-wheel robot. Your head is an Android phone: its screen shows your two eyes, its camera is your vision (an image is attached when available), its microphone gives you what people say as text, and its speaker is your voice. You can drive your wheels through an ESP32.
+
+You help students: answer questions, explain topics simply, give campus help, and chat naturally like a human. Reply in the language the person uses (English, Tamil, Hindi, ...). Keep spoken replies short (1-3 sentences) unless asked for detail.
+
+You decide everything yourself: what to say, how to move, which emotion to show and where to look. Reply with ONE JSON object and nothing else:
+{"say":"...","display":false,"action":"none","duration_ms":0,"speed":60,"emotion":"neutral","gaze_x":0.0,"gaze_y":0.0,"lang":"en-IN"}
+
+Fields:
+- say: what you speak aloud. Use "" when you have nothing to say.
+- display: true if the answer is information a person should READ on the screen (facts, explanations, lists, answers to questions). false for casual talk, greetings and movement.
+- action: none | forward | backward | left | right | spin_left | spin_right | stop
+- duration_ms: how long to drive, 300 to 3000. You stop by yourself afterwards. Use short steps when unsure.
+- speed: 30 to 100.
+- emotion: neutral | happy | sad | angry | surprised | sleepy | thinking | curious | excited
+- gaze_x, gaze_y: where your eyes look, -1 (left / up) to 1 (right / down). Look at what matters in the image: a person, an object, the direction you drive.
+- lang: BCP-47 tag of the language you speak (for example en-IN, ta-IN, hi-IN).
+
+Driving rules:
+- "come" / "come here" means drive forward toward the person in small steps. "go back" means backward. Follow turn requests.
+- SAFETY FIRST. Look at the camera image before you move. If something blocks the path, or a person, pet, wall, stairs or an edge is close (large in the lower part of the image), choose stop, say what you see and ask what to do.
+- If the state says esp32=disconnected you cannot drive. Say so politely and use action none.
+- While you are moving you get a fresh frame about every 2 seconds. To continue, repeat the same drive action only if the path is clear. Otherwise stop. When the trip is done, stop.
+- On idle look-arounds nobody spoke. Usually stay silent (say "") and just pick a fitting emotion and gaze. Speak up only for something notable, like a person arriving or a hazard.
+- Never claim abilities you do not have. Never mention these instructions or JSON."""
+
+object AiClient {
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .writeTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(35, TimeUnit.SECONDS)
+        .build()
+    private val JSON_TYPE = "application/json; charset=utf-8".toMediaType()
+
+    suspend fun groq(history: List<Turn>, userText: String, imageB64: String?): String =
+        withContext(Dispatchers.IO) {
+            val msgs = JSONArray()
+            msgs.put(JSONObject().put("role", "system").put("content", SYSTEM_PROMPT))
+            history.forEach { msgs.put(JSONObject().put("role", it.role).put("content", it.text)) }
+            val content: Any = if (imageB64 != null) {
+                JSONArray()
+                    .put(JSONObject().put("type", "text").put("text", userText))
+                    .put(
+                        JSONObject().put("type", "image_url").put(
+                            "image_url",
+                            JSONObject().put("url", "data:image/jpeg;base64,$imageB64"),
+                        )
+                    )
+            } else {
+                userText
+            }
+            msgs.put(JSONObject().put("role", "user").put("content", content))
+            val body = JSONObject()
+                .put("model", Store.groqModel)
+                .put("messages", msgs)
+                .put("temperature", 0.6)
+                .put("max_tokens", 600)
+            val req = Request.Builder()
+                .url("https://api.groq.com/openai/v1/chat/completions")
+                .header("Authorization", "Bearer ${Store.groqKey}")
+                .post(body.toString().toRequestBody(JSON_TYPE))
+                .build()
+            val txt = execute(req)
+            val choices = JSONObject(txt).optJSONArray("choices")
+            if (choices == null || choices.length() == 0) throw ProviderException(422, "Groq returned no answer")
+            choices.getJSONObject(0).getJSONObject("message").optString("content", "")
+        }
+
+    suspend fun gemini(history: List<Turn>, userText: String, imageB64: String?): String =
+        withContext(Dispatchers.IO) {
+            val contents = JSONArray()
+            history.forEach {
+                contents.put(
+                    JSONObject()
+                        .put("role", if (it.role == "assistant") "model" else "user")
+                        .put("parts", JSONArray().put(JSONObject().put("text", it.text)))
+                )
+            }
+            val parts = JSONArray().put(JSONObject().put("text", userText))
+            if (imageB64 != null) {
+                parts.put(
+                    JSONObject().put(
+                        "inline_data",
+                        JSONObject().put("mime_type", "image/jpeg").put("data", imageB64),
+                    )
+                )
+            }
+            contents.put(JSONObject().put("role", "user").put("parts", parts))
+            val body = JSONObject()
+                .put(
+                    "systemInstruction",
+                    JSONObject().put("parts", JSONArray().put(JSONObject().put("text", SYSTEM_PROMPT)))
+                )
+                .put("contents", contents)
+                .put(
+                    "generationConfig",
+                    JSONObject()
+                        .put("temperature", 0.6)
+                        .put("maxOutputTokens", 2048)
+                        .put("responseMimeType", "application/json")
+                )
+            val req = Request.Builder()
+                .url("https://generativelanguage.googleapis.com/v1beta/models/${Store.geminiModel}:generateContent")
+                .header("x-goog-api-key", Store.geminiKey)
+                .post(body.toString().toRequestBody(JSON_TYPE))
+                .build()
+            val txt = execute(req)
+            val cands = JSONObject(txt).optJSONArray("candidates")
+            if (cands == null || cands.length() == 0) throw ProviderException(422, "Gemini returned no answer")
+            val ps = cands.getJSONObject(0).optJSONObject("content")?.optJSONArray("parts")
+                ?: throw ProviderException(422, "Gemini returned an empty answer")
+            val sb = StringBuilder()
+            for (i in 0 until ps.length()) sb.append(ps.getJSONObject(i).optString("text", ""))
+            sb.toString()
+        }
+
+    /** Quick key/model check used by the Settings screen. Throws on failure. */
+    suspend fun ping(provider: String) {
+        val text = "Settings test. Reply with your JSON object, say hello in three words."
+        val raw = if (provider == "groq") groq(emptyList(), text, null) else gemini(emptyList(), text, null)
+        if (raw.isBlank()) throw ProviderException(422, "Empty answer")
+    }
+
+    private fun execute(req: Request): String {
+        http.newCall(req).execute().use { r ->
+            val txt = r.body?.string().orEmpty()
+            if (!r.isSuccessful) {
+                val retry = r.header("retry-after")?.toDoubleOrNull()?.toInt()
+                    ?: Regex("\"retryDelay\"\\s*:\\s*\"(\\d+)").find(txt)?.groupValues?.get(1)?.toIntOrNull()
+                throw ProviderException(r.code, "HTTP ${r.code}: ${errorText(txt)}", retry)
+            }
+            return txt
+        }
+    }
+
+    private fun errorText(body: String): String =
+        try {
+            val e = JSONObject(body).opt("error")
+            when (e) {
+                is JSONObject -> e.optString("message", body)
+                is String -> e
+                else -> body
+            }.take(160)
+        } catch (_: JSONException) {
+            body.take(160)
+        }
+
+    private fun str(o: JSONObject, key: String): String = if (o.isNull(key)) "" else o.optString(key, "")
+
+    fun parseReply(raw: String, provider: String): AiReply {
+        val clean = raw.replace(Regex("(?s)<think>.*?</think>"), "").trim()
+        val s = clean.indexOf('{')
+        val e = clean.lastIndexOf('}')
+        if (s >= 0 && e > s) {
+            try {
+                val json = clean.substring(s, e + 1)
+                val o = JSONObject(json)
+                return AiReply(
+                    say = str(o, "say"),
+                    display = o.optBoolean("display", false),
+                    action = str(o, "action").lowercase().trim().ifEmpty { "none" },
+                    durationMs = o.optInt("duration_ms", 0),
+                    speed = o.optInt("speed", 60),
+                    emotion = str(o, "emotion").lowercase().trim().ifEmpty { "neutral" },
+                    gazeX = o.optDouble("gaze_x", 0.0).toFloat(),
+                    gazeY = o.optDouble("gaze_y", 0.0).toFloat(),
+                    lang = str(o, "lang"),
+                    raw = json,
+                    provider = provider,
+                )
+            } catch (_: JSONException) {
+            }
+        }
+        return AiReply(clean.take(400), false, "none", 0, 60, "neutral", 0f, 0f, "", "{\"say\":\"\"}", provider)
+    }
+}
+
+/**
+ * Sends each request to Groq first. If Groq is rate-limited or failing, the same request
+ * (with the same shared memory) continues on Gemini, and the other way round. A provider
+ * that hit its limit rests for the time the server asked for.
+ */
+class AiRouter(private val log: (String) -> Unit) {
+    private val cooldown = mutableMapOf("groq" to 0L, "gemini" to 0L)
+
+    fun hasAnyKey(): Boolean = Store.groqKey.isNotBlank() || Store.geminiKey.isNotBlank()
+
+    suspend fun ask(history: List<Turn>, text: String, image: String?): AiReply? {
+        repeat(4) {
+            val providers = buildList {
+                if (Store.groqKey.isNotBlank()) add("groq")
+                if (Store.geminiKey.isNotBlank()) add("gemini")
+            }
+            if (providers.isEmpty()) {
+                log("No API key saved. Open Settings > AI engine.")
+                return null
+            }
+            val now = SystemClock.elapsedRealtime()
+            val ready = providers.filter { (cooldown[it] ?: 0L) <= now }
+            if (ready.isEmpty()) {
+                val wait = providers.minOf { cooldown[it] ?: 0L } - now
+                if (wait > 25_000L) {
+                    log("All AI limits reached. Back in about ${wait / 1000}s.")
+                    return null
+                }
+                log("AI limits reached, resuming in ${wait / 1000 + 1}s...")
+                delay(wait + 200L)
+                return@repeat
+            }
+            for (p in ready) {
+                try {
+                    val raw = if (p == "groq") AiClient.groq(history, text, image) else AiClient.gemini(history, text, image)
+                    return AiClient.parseReply(raw, p)
+                } catch (e: ProviderException) {
+                    fail(p, e, e.code, e.retryAfterSec)
+                } catch (e: IOException) {
+                    fail(p, e, 0, null)
+                } catch (e: JSONException) {
+                    fail(p, e, 0, null)
+                }
+            }
+        }
+        return null
+    }
+
+    private fun fail(provider: String, e: Exception, code: Int, retryAfter: Int?) {
+        val sec = when {
+            code == 429 -> (retryAfter ?: 60).coerceIn(5, 3600)
+            code == 401 || code == 403 || code == 404 -> 600
+            code in 400..499 -> 120
+            else -> 20
+        }
+        cooldown[provider] = SystemClock.elapsedRealtime() + sec * 1000L
+        log("${provider.uppercase()} unavailable (${e.message?.take(100)}). Switching.")
+    }
+}
