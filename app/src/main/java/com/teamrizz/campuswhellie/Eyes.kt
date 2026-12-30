@@ -37,6 +37,7 @@ class EyeState {
     var scale by mutableFloatStateOf(1f)
     var alpha by mutableFloatStateOf(1f)
     var bob by mutableFloatStateOf(0f)
+    var mouth by mutableFloatStateOf(0f)     // 0..1 how far the mouth is open
 
     @Volatile var speaking = false
     @Volatile var listening = false
@@ -76,6 +77,7 @@ class EyeState {
                 set(0.8f, 0.2f, 0.08f, 0f, 1.0f)
                 lookAt(-0.55f, -0.6f, 5000L)
             }
+            "love" -> set(0.8f, -0.15f, 0.05f, 0.6f, 1.12f)
             "curious" -> set(1.0f, -0.2f, 0f, 0f, 1.1f)
             else -> set(1.0f, 0f, 0f, 0f, 1.0f)
         }
@@ -133,6 +135,9 @@ class EyeState {
             alpha = ease(alpha, tAlpha, 8f, dt)
             bob = if (speaking) sin(nowMs / 1000f * 10f) * 0.012f else ease(bob, 0f, 8f, dt)
 
+            val talk = if (speaking) 0.25f + 0.75f * kotlin.math.abs(sin(nowMs / 90f) * sin(nowMs / 230f)) else 0f
+            mouth = ease(mouth, talk, 25f, dt)
+
             val p = if (blinkStartMs < 0) 1f else (nowMs - blinkStartMs) / 190f
             val blink = when {
                 p >= 1f -> 1f
@@ -166,6 +171,16 @@ fun EyesCanvas(state: EyeState, modifier: Modifier = Modifier) {
             startY = y0,
             endY = y0 + hh,
         )
+        if (state.mouth > 0.02f) {
+            val mw = eyeW * (0.9f - 0.25f * state.mouth)
+            val mh = eyeW * (0.06f + 0.22f * state.mouth)
+            drawRoundRect(
+                color = EyeBottom.copy(alpha = a),
+                topLeft = Offset(cx - mw / 2f, cy + eyeH * 0.66f - mh / 2f),
+                size = Size(mw, mh),
+                cornerRadius = CornerRadius(mh / 2f, mh / 2f),
+            )
+        }
         for (i in 0..1) {
             val x0 = if (i == 0) cx - gap / 2f - eyeW else cx + gap / 2f
             val cover = state.lidTop * hh

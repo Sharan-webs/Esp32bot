@@ -18,6 +18,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -46,6 +47,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -82,32 +84,7 @@ fun SettingsScreen(onBack: () -> Unit) {
     val volts by BtLink.batteryVolts.collectAsState()
     var picker by remember { mutableStateOf(false) }
 
-    var groqKey by remember { mutableStateOf(Store.groqKey) }
-    var groqModel by remember { mutableStateOf(Store.groqModel) }
-    var geminiKey by remember { mutableStateOf(Store.geminiKey) }
-    var geminiModel by remember { mutableStateOf(Store.geminiModel) }
-    var voiceLang by remember { mutableStateOf(Store.voiceLang) }
-    var showGroq by remember { mutableStateOf(false) }
-    var showGemini by remember { mutableStateOf(false) }
-    var saved by remember { mutableStateOf(false) }
-    var groqTest by remember { mutableStateOf("") }
-    var geminiTest by remember { mutableStateOf("") }
-    var memoryCleared by remember { mutableStateOf(false) }
-
-    fun save() {
-        Store.groqKey = groqKey
-        Store.groqModel = groqModel
-        Store.geminiKey = geminiKey
-        Store.geminiModel = geminiModel
-        Store.voiceLang = voiceLang
-    }
-
-    LaunchedEffect(saved) {
-        if (saved) {
-            delay(2200)
-            saved = false
-        }
-    }
+    var cleared by remember { mutableStateOf(false) }
 
     Column(
         Modifier
@@ -179,83 +156,17 @@ fun SettingsScreen(onBack: () -> Unit) {
 
         Spacer(Modifier.height(28.dp))
 
-        // ---------------- API ----------------
-        SectionTitle("API integration")
-        Text(
-            "Groq answers first. If Groq reaches its limit, Gemini continues with the same memory, and the other way round, so the AI never stops.",
-            fontSize = 12.sp, color = Palette.Muted, lineHeight = 18.sp,
-        )
-        Spacer(Modifier.height(12.dp))
-        Column(
-            Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(Palette.Card).padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Field("Groq API key", groqKey, { groqKey = it }, secret = !showGroq, onToggle = { showGroq = !showGroq }, toggled = showGroq)
-            Field("Groq model", groqModel, { groqModel = it })
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                OutlinedButton(
-                    onClick = {
-                        save()
-                        groqTest = "Testing..."
-                        scope.launch {
-                            groqTest = try {
-                                AiClient.ping("groq")
-                                "Groq works"
-                            } catch (e: Exception) {
-                                "Groq error: ${e.message?.take(140)}"
-                            }
-                        }
-                    },
-                    shape = RoundedCornerShape(12.dp),
-                ) { Text("Test Groq", color = Color.White, fontSize = 13.sp) }
-                Spacer(Modifier.size(12.dp))
-                TestResult(groqTest)
-            }
-            Spacer(Modifier.height(6.dp))
-            Field("Gemini API key", geminiKey, { geminiKey = it }, secret = !showGemini, onToggle = { showGemini = !showGemini }, toggled = showGemini)
-            Field("Gemini model", geminiModel, { geminiModel = it })
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                OutlinedButton(
-                    onClick = {
-                        save()
-                        geminiTest = "Testing..."
-                        scope.launch {
-                            geminiTest = try {
-                                AiClient.ping("gemini")
-                                "Gemini works"
-                            } catch (e: Exception) {
-                                "Gemini error: ${e.message?.take(140)}"
-                            }
-                        }
-                    },
-                    shape = RoundedCornerShape(12.dp),
-                ) { Text("Test Gemini", color = Color.White, fontSize = 13.sp) }
-                Spacer(Modifier.size(12.dp))
-                TestResult(geminiTest)
-            }
-            Spacer(Modifier.height(6.dp))
-            Field("Voice language (en-IN, ta-IN, hi-IN ...)", voiceLang, { voiceLang = it })
-        }
-        Spacer(Modifier.height(16.dp))
-        Button(
-            onClick = {
-                save()
-                saved = true
-            },
-            modifier = Modifier.fillMaxWidth().height(54.dp),
-            shape = RoundedCornerShape(16.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = Palette.Accent, contentColor = Color.Black),
-        ) { Text(if (saved) "Saved" else "Save", fontWeight = FontWeight.Medium) }
+        BrainSettings()
 
         Spacer(Modifier.height(12.dp))
         OutlinedButton(
             onClick = {
-                Store.memory = "[]"
-                memoryCleared = true
+                Store.memory = "{}"
+                cleared = true
             },
             modifier = Modifier.fillMaxWidth().height(48.dp),
             shape = RoundedCornerShape(16.dp),
-        ) { Text(if (memoryCleared) "AI memory cleared" else "Clear AI memory", color = Color.White) }
+        ) { Text(if (cleared) "Memory erased" else "Erase robot memory", color = Color.White) }
 
         Spacer(Modifier.height(40.dp))
     }
@@ -283,16 +194,84 @@ private fun SectionTitle(t: String) {
     Text(t, fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Color.White, modifier = Modifier.padding(bottom = 10.dp))
 }
 
+/** Everything about the brain. Each change is saved as you type. */
 @Composable
-private fun TestResult(text: String) {
-    if (text.isNotEmpty()) {
-        val ok = text.endsWith("works")
-        val color = when {
-            ok -> Palette.Good
-            text.startsWith("Testing") -> Palette.Muted
-            else -> Palette.Bad
+private fun BrainSettings() {
+    SectionTitle("Robot")
+    Card {
+        var owner by remember { mutableStateOf(Store.ownerName) }
+        var lang by remember { mutableStateOf(Store.voiceLang) }
+        Field("Your name (the owner)", owner, { owner = it; Store.ownerName = it })
+        Field("Voice language (en-IN, ta-IN, hi-IN ...)", lang, {
+            lang = it
+            Store.voiceLang = it
+            Store.voiceName = ""
+        })
+        Toggle("Instant ears", "Phone speech recognition. Off = Groq Whisper (slower, has limits).", Store.phoneEars) { Store.phoneEars = it }
+        Toggle("Instant drive words", "\"Come\", \"back\", \"stop\" move the wheels without waiting for the AI.", Store.reflex) { Store.reflex = it }
+        Toggle("Body gestures", "Small wheel nods and dances. Keep off if the robot is on a table.", Store.gestures) { Store.gestures = it }
+        Toggle("Speaks on its own", "Says something after 2 quiet minutes. Uses free quota.", Store.curious) { Store.curious = it }
+    }
+    Spacer(Modifier.height(28.dp))
+    SectionTitle("Free AI models")
+    Text(
+        "Add as many free keys as you like. The fastest one answers; when one hits its limit the next takes over. Models are separated by commas.",
+        fontSize = 12.sp, color = Palette.Muted, lineHeight = 18.sp,
+    )
+    Spacer(Modifier.height(12.dp))
+    Provider.values().forEach { p ->
+        ProviderCard(p)
+        Spacer(Modifier.height(12.dp))
+    }
+}
+
+@Composable
+private fun ProviderCard(p: Provider) {
+    val scope = rememberCoroutineScope()
+    var key by remember { mutableStateOf(Store.key(p)) }
+    var models by remember { mutableStateOf(Store.models(p)) }
+    var url by remember { mutableStateOf(Store.localUrl) }
+    var show by remember { mutableStateOf(false) }
+    var result by remember { mutableStateOf("") }
+    Card {
+        Text(p.title, fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Color.White)
+        Text(p.keyHint, fontSize = 11.sp, color = Palette.Accent)
+        if (p == Provider.LOCAL) {
+            Field("Server address", url, { url = it; Store.localUrl = it })
+        } else {
+            Field("API key", key, { key = it; Store.setKey(p, it) }, secret = !show, onToggle = { show = !show }, toggled = show)
         }
-        Text(text, color = color, fontSize = 12.sp, lineHeight = 16.sp)
+        Field("Models", models, { models = it; Store.setModels(p, it) })
+        OutlinedButton(
+            onClick = {
+                result = "Testing..."
+                scope.launch { result = AiRouter {}.test(p) }
+            },
+            shape = RoundedCornerShape(12.dp),
+        ) { Text("Test", color = Color.White, fontSize = 13.sp) }
+        if (result.isNotEmpty()) Text(result, color = Palette.Muted, fontSize = 11.sp, lineHeight = 16.sp)
+    }
+}
+
+@Composable
+private fun Card(content: @Composable ColumnScope.() -> Unit) {
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(Palette.Card).padding(18.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        content = content,
+    )
+}
+
+@Composable
+private fun Toggle(title: String, detail: String, initial: Boolean, onChange: (Boolean) -> Unit) {
+    var on by remember { mutableStateOf(initial) }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(title, fontSize = 14.sp, color = Color.White)
+            Text(detail, fontSize = 11.sp, color = Palette.Muted, lineHeight = 15.sp)
+        }
+        Spacer(Modifier.size(10.dp))
+        Switch(checked = on, onCheckedChange = { on = it; onChange(it) })
     }
 }
 

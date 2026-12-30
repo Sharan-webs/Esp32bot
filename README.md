@@ -1,33 +1,28 @@
-# CampusWhellie! - Team Rizz~
+# CampusWhellie v5 - Team Rizz~
 
-Android app for the CampusWhellie robot: a phone on top of a 4-wheel ESP32 car.
+A phone on a four-wheel ESP32 car, with a humanoid-style brain.
 
-* **Full AI powered engine** - camera, microphone and speaker run live. Groq and Gemini decide everything (speech, eye emotion, gaze, driving). Nothing is hard-coded.
-* **Bluetooth controller** - front, back, left, right, 360 roll and a speed slider.
-* **Settings** - connect to the ESP32 over Bluetooth and save/edit the Groq and Gemini API keys.
+## What is new
+* **Instant ears**: the phone's speech recogniser shows words while you speak (Whisper is the backup).
+* **Talks while thinking**: each sentence is spoken as soon as the model writes it.
+* **Many free models**: Groq, Gemini, Cerebras, OpenRouter and your own LLM. A slow model gets a second one racing it.
+* **Memory**: recent chat, lasting facts, a diary, and the driven path ("go back the way you came").
+* **Body**: moods, eyes, mouth, gestures, driving, reminders.
+* **One voice**, the same offline voice every time.
 
-## Build the APK on GitHub
+## Keys (all have free tiers; limits change)
+console.groq.com, aistudio.google.com, cloud.cerebras.ai, openrouter.ai. Settings > Test shows which models work.
 
-1. Create a new GitHub repository and upload everything in this folder (keep the `.github` folder).
-2. Open the **Actions** tab. The workflow **Build APK** runs on every push (or press *Run workflow*).
-3. When it turns green, open the run and download the **CampusWhellie-debug-apk** artifact. Unzip it and install `app-debug.apk` on the phone.
+## Your own LLM (optional)
+Run an OpenAI-compatible server on the same phone, for example llama.cpp's `llama-server -m model.gguf --port 8080`
+in Termux. In Settings > My own LLM keep the address and type any model name. Only localhost is allowed over plain http.
+A small model on a phone is usually slower and less clever than the free online ones.
 
-You can also open the folder in Android Studio and press Run.
+## Using it
+Tap the face to interrupt. Long-press for power off. While it speaks, its ears are closed so it does not hear itself.
 
-## First run
+## Build
+Push to GitHub, open **Actions**, download the APK. The first v5 install needs the old app removed once.
 
-1. Team Rizz~ splash, then the permission page. Tap each card, switch the permission on in Settings, come back. The Continue button appears at the bottom.
-2. Home > gear icon (top right) > **Connect with ESP32** > tap **ESP32-BOT**. The first time, accept the pairing request.
-3. In the same screen, paste your **Groq** and/or **Gemini** key and press **Save**. Use the **Test** buttons to check the key and the model name.
-4. Home > **Full AI powered engine** > choose **EYE** or **EYE WITH TERMINAL** > **POWER ON**. Long-press the screen for the power-off button.
-
-## Notes
-
-* Model names are editable in Settings because providers rename models. Defaults: Groq `qwen/qwen3.8-27b`, Gemini `gemini-2.5-flash`. Both must accept images. If a Test button shows a "model not found" error, copy a current vision model name from the provider's docs.
-* Groq is tried first; on a rate limit or error the request continues on Gemini with the same shared memory (last 8 exchanges, kept between launches). Use *Clear AI memory* in Settings to wipe it.
-* Speech recognition uses the phone's Google speech service and needs internet. Set the voice language (for example `ta-IN`, `hi-IN`) in Settings.
-* Keys are stored in the app's private storage on the phone.
-
-## ESP32 protocol
-
-Text lines over Bluetooth SPP: `M,<left>,<right>` (-100..100), `S` (stop), `P` (ping). The ESP32 stops by itself 700 ms after the last command.
+## ESP32 protocol (unchanged)
+`M,<left>,<right>` (-100..100), `S`, `P`.
