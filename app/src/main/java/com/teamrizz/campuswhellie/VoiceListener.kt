@@ -57,10 +57,12 @@ class VoiceListener(
             var quiet = 0
             var voiced = 0
             var talking = false
+            var peak = 0.0
 
             fun reset() {
                 if (talking) onSpeech(false)
                 talking = false
+                peak = 0.0
                 sentence.clear()
                 preRoll.clear()
                 loud = 0
@@ -102,7 +104,9 @@ class VoiceListener(
                     }
                 } else {
                     sentence.add(copy)
-                    if (isLoud) {
+                    peak = max(peak, rms)
+                    // motor noise is quieter than your voice, so it must not keep the sentence open
+                    if (isLoud && rms > peak * 0.3) {
                         voiced++
                         quiet = 0
                     } else quiet++

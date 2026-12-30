@@ -61,6 +61,9 @@ object BtLink {
     @Volatile
     var distanceCm: Int = -1
 
+    /** Battery voltage sent by the ESP32 as BAT,<volts>. -1 = no reading yet. */
+    val batteryVolts = MutableStateFlow(-1f)
+
     private var socket: BluetoothSocket? = null
     private var output: OutputStream? = null
     private val writer = Executors.newSingleThreadExecutor()
@@ -201,6 +204,7 @@ object BtLink {
     private fun handleLine(l: String) {
         if (l.isEmpty()) return
         if (l.startsWith("D,")) distanceCm = l.substring(2).toIntOrNull() ?: -1
+        if (l.startsWith("BAT,")) batteryVolts.value = l.substring(4).toFloatOrNull() ?: -1f
         lines.tryEmit(l)
     }
 
@@ -233,5 +237,6 @@ object BtLink {
         runCatching { socket?.close() }
         output = null
         socket = null
+        batteryVolts.value = -1f
     }
 }

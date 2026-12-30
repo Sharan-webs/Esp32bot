@@ -435,7 +435,9 @@ class AiEngine(
     private suspend fun transcriber() {
         for (audio in sentences) {
             liveHeard = "..."
+            val t0 = SystemClock.elapsedRealtime()
             val text = router.hear(audio)
+            log("Hearing took ${SystemClock.elapsedRealtime() - t0} ms")
             liveHeard = ""
             if (!text.isNullOrBlank()) onHeard(text)
         }
@@ -456,11 +458,22 @@ class AiEngine(
 
     private var heardAt = 0L
 
-    /** Nothing is programmed here: every sentence goes to the AI. */
+    /** Drive words run at once on the phone; everything else goes to the AI. */
     private fun onHeard(text: String) {
         log("HEARD  \"$text\"", K_IN)
         heardAt = SystemClock.elapsedRealtime()
-        dispatch(Ev.Heard(text))
+        val cmd = DriveWords.match(text)
+        if (cmd == null) {
+            dispatch(Ev.Heard(text))
+            return
+        }
+        aiJob?.cancel()
+        if (cmd.action == "stop") {
+            stopMove()
+            log("ACT  stop", K_ACT)
+        } else {
+            startMove(cmd.action, 60, cmd.ms)
+        }
     }
 
     // ================= on-screen answer ===================================

@@ -79,6 +79,7 @@ fun SettingsScreen(onBack: () -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val link by BtLink.state.collectAsState()
+    val volts by BtLink.batteryVolts.collectAsState()
     var picker by remember { mutableStateOf(false) }
 
     var groqKey by remember { mutableStateOf(Store.groqKey) }
@@ -158,6 +159,21 @@ fun SettingsScreen(onBack: () -> Unit) {
                     modifier = Modifier.fillMaxWidth().height(48.dp),
                     shape = RoundedCornerShape(16.dp),
                 ) { Text("Disconnect", color = Color.White) }
+            }
+        }
+
+        Spacer(Modifier.height(28.dp))
+
+        // ---------------- BATTERY ----------------
+        SectionTitle("Robot battery")
+        Column(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(Palette.Card).padding(18.dp),
+        ) {
+            if (volts > 0f) {
+                Text("${batteryPercent(volts)}%", fontSize = 40.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                Text(String.format("%.2f V", volts), fontSize = 13.sp, color = Palette.Muted)
+            } else {
+                Text("No reading. Connect the ESP32 with the battery sensor.", fontSize = 13.sp, color = Palette.Muted)
             }
         }
 
@@ -245,6 +261,21 @@ fun SettingsScreen(onBack: () -> Unit) {
     }
 
     if (picker) DevicePickerSheet(onDismiss = { picker = false })
+}
+
+/** Li-ion 18650 estimate. Above 5 V is treated as two cells in series. */
+private fun batteryPercent(volts: Float): Int {
+    val v = if (volts > 5f) volts / 2f else volts
+    val curve = listOf(
+        3.30f to 0, 3.50f to 8, 3.60f to 15, 3.70f to 35, 3.75f to 45,
+        3.80f to 55, 3.90f to 70, 4.00f to 82, 4.10f to 92, 4.20f to 100,
+    )
+    if (v <= curve.first().first) return 0
+    if (v >= curve.last().first) return 100
+    val i = curve.indexOfFirst { it.first >= v }
+    val (v1, p1) = curve[i - 1]
+    val (v2, p2) = curve[i]
+    return (p1 + (v - v1) / (v2 - v1) * (p2 - p1)).toInt()
 }
 
 @Composable
