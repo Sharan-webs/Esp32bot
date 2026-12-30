@@ -107,7 +107,7 @@ class VoiceListener(
                         quiet = 0
                     } else quiet++
                     val tooLong = sentence.size >= 400 // 8 s
-                    if (quiet >= 25 || tooLong) { // 0.5 s of silence ends a sentence
+                    if (quiet >= 14 || tooLong) { // 0.28 s of silence ends a sentence
                         if (voiced >= 8) onSentence(wav(sentence, rate))
                         if (tooLong) floor = max(floor, rms * 0.8) // adapt to steady noise
                         reset()

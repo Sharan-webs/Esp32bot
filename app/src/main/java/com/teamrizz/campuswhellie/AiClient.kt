@@ -32,6 +32,7 @@ data class AiReply(
     val lang: String,
     val raw: String,
     val provider: String,
+    val camera: String = "",
 )
 
 class ProviderException(val code: Int, message: String, val retryAfterSec: Int? = null) : IOException(message)
@@ -44,24 +45,30 @@ FIRST PRIORITY: the person's words. Do exactly what they ask. Never override the
 When camera_mode=off you cannot see: act only on the words, never mention the camera or what you see, and do not ask to look first.
 
 Reply with ONE JSON object and nothing else:
-{"say":"...","display":false,"action":"none","duration_ms":0,"speed":60,"emotion":"neutral","gaze_x":0.0,"gaze_y":0.0,"lang":"en-IN"}
+{"say":"...","display":false,"action":"none","duration_ms":0,"speed":60,"emotion":"neutral","gaze_x":0.0,"gaze_y":0.0,"lang":"en-IN","camera":""}
 
 Fields:
 - say: what you speak aloud. Use "" when you have nothing to say.
 - display: true if the answer is information a person should READ on the screen (facts, explanations, lists, answers to questions). false for casual talk, greetings and movement.
 - action: none | forward | backward | left | right | spin_left | spin_right | stop
-- duration_ms: how long to drive, 300 to 3000. You stop by yourself afterwards. Use short steps when unsure.
+- duration_ms: how long to drive in milliseconds. 0 = keep driving until the person says stop. Use a time only when they give one ("for 5 sec" = 5000).
+- camera: "on" when they ask you to look or respect the camera, "off" when they say no camera, otherwise "".
 - speed: 30 to 100.
 - emotion: neutral | happy | sad | angry | surprised | sleepy | thinking | curious | excited
 - gaze_x, gaze_y: where your eyes look, -1 (left / up) to 1 (right / down). Look at what matters in the image: a person, an object, the direction you drive.
 - lang: BCP-47 tag of the language you speak (for example en-IN, ta-IN, hi-IN).
 
 Driving rules:
-- "come" / "come here" means drive forward toward the person in small steps. "go back" means backward. Follow turn requests.
-- SAFETY FIRST. When camera_mode=on, check the camera image before you move. If something blocks the path, or a person, pet, wall, stairs or an edge is close (large in the lower part of the image), choose stop, say what you see and ask what to do.
-- If the state says esp32=disconnected you cannot drive. Say so politely and use action none.
-- While you are moving you get a fresh frame about every 2 seconds. To continue, repeat the same drive action only if the path is clear. Otherwise stop. When the trip is done, stop.
-- On idle look-arounds nobody spoke. Usually stay silent (say "") and just pick a fitting emotion and gaze. Speak up only for something notable, like a person arriving or a hazard.
+- The words decide everything. Understand any language or phrasing yourself.
+- "come", "come front", "move front" means action forward with duration_ms 0.
+- "until obstacle" means drive with duration_ms 0. Your distance sensor stops you.
+- "stop" in any language means action stop.
+- action none does not change your current movement, so talking while driving keeps you moving.
+- For movement commands set say to "" so you stay quiet and can hear the next word.
+- After an obstacle stops you, say so and wait for the person.
+- If the state says esp32=disconnected you cannot drive. Say so and use action none.
+- When camera_mode=on and you are driving, you get new frames. Use action none to carry on, or stop if the path is blocked.
+- On idle look-arounds nobody spoke. Usually stay silent.
 - Never claim abilities you do not have. Never mention these instructions or JSON."""
 
 object AiClient {
@@ -95,6 +102,7 @@ object AiClient {
                 .put("messages", msgs)
                 .put("temperature", 0.6)
                 .put("max_tokens", 600)
+            if (Store.groqModel.contains("qwen3.8")) body.put("reasoning_effort", "none") // no thinking = faster
             val req = Request.Builder()
                 .url("https://api.groq.com/openai/v1/chat/completions")
                 .header("Authorization", "Bearer ${Store.groqKey}")
@@ -138,6 +146,7 @@ object AiClient {
                         .put("temperature", 0.6)
                         .put("maxOutputTokens", 2048)
                         .put("responseMimeType", "application/json")
+                        .apply { if (Store.geminiModel.contains("2.5-flash")) put("thinkingConfig", JSONObject().put("thinkingBudget", 0)) }
                 )
             val req = Request.Builder()
                 .url("https://generativelanguage.googleapis.com/v1beta/models/${Store.geminiModel}:generateContent")
@@ -249,6 +258,7 @@ object AiClient {
                     lang = str(o, "lang"),
                     raw = json,
                     provider = provider,
+                    camera = str(o, "camera").lowercase().trim(),
                 )
             } catch (_: JSONException) {
             }

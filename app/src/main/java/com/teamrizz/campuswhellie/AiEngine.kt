@@ -215,12 +215,17 @@ class AiEngine(
             }
             return
         }
+        if (ev is Ev.Heard) log("AI took ${SystemClock.elapsedRealtime() - heardAt} ms")
         applyReply(reply, ev)
         val meaningful = ev !is Ev.Observe || reply.say.isNotBlank() || reply.action !in setOf("none", "")
         if (meaningful) memorize(Turn("user", prompt), Turn("assistant", reply.raw))
     }
 
     private fun applyReply(r: AiReply, ev: Ev) {
+        when (r.camera) {
+            "on" -> setCamera(true)
+            "off" -> setCamera(false)
+        }
         eyes.setEmotion(r.emotion, if (ev is Ev.Observe && !ev.moving) 25_000L else 9000L)
         eyes.lookAt(r.gazeX, r.gazeY, 5000L)
         val act = if (r.action == "none" || r.action.isEmpty()) "" else "  >> ${r.action} ${r.speed}% ${r.durationMs}ms"
@@ -233,7 +238,7 @@ class AiEngine(
             "forward", "backward", "left", "right", "spin_left", "spin_right" ->
                 startMove(r.action, r.speed, r.durationMs)
             else -> {
-                if (r.action == "stop" || (ev is Ev.Observe && ev.moving)) {
+                if (r.action == "stop") {
                     stopMove()
                     log("ACT  stop", K_ACT)
                 }
@@ -287,14 +292,14 @@ class AiEngine(
             return
         }
         val speed = speedIn.coerceIn(30, 100)
-        val dur = durIn.coerceIn(300, 3000)
+        val dur = durIn.coerceAtLeast(0) // 0 = until told to stop
         val (l, r) = mix(action, speed) ?: return
         moveJob?.cancel()
         currentMove = action
-        log("ACT  $action  L=$l R=$r  ${dur}ms", K_ACT)
+        log("ACT  $action  L=$l R=$r  ${if (dur == 0) "until stop" else "${dur}ms"}", K_ACT)
         moveJob = scope.launch {
             val end = SystemClock.elapsedRealtime() + dur
-            while (isActive && SystemClock.elapsedRealtime() < end) {
+            while (isActive && BtLink.isConnected() && (dur == 0 || SystemClock.elapsedRealtime() < end)) {
                 BtLink.send("M,$l,$r")
                 delay(200)
             }
@@ -420,7 +425,7 @@ class AiEngine(
         speaking = false
         eyes.speaking = false
         scope.launch {
-            delay(300) // let the speaker echo die
+            delay(150) // let the speaker echo die
             if (!speaking) mic.muted = false
         }
     }
@@ -436,16 +441,8 @@ class AiEngine(
         }
     }
 
-    /** Tap on the screen: stop at once, without waiting for the voice. */
-    fun emergencyStop() {
-        aiJob?.cancel()
-        stopMove()
-        runCatching { tts?.stop() }
-        speakingDone()
-        log("ACT  stop (screen tap)", K_ACT)
-    }
-
     private fun setCamera(on: Boolean) {
+        if (on == cameraMode) return
         cameraMode = on
         if (on) {
             owner?.let { startCamera(it) }
@@ -455,56 +452,15 @@ class AiEngine(
             frameB64 = null
         }
         log("Camera mode ${if (on) "ON" else "OFF"}", K_ACT)
-        speak(if (on) "Camera on." else "Camera off. Words only.", "en-IN")
     }
 
-    /** Words first: simple commands run here instantly, everything else goes to the AI. */
-    private fun onHeard(raw: String) {
-        log("HEARD  \"$raw\"", K_IN)
-        aiJob?.cancel()
-        if (currentMove != "stopped") stopMove()
+    private var heardAt = 0L
 
-        val t = raw.lowercase().replace("'", "")
-            .replace(Regex("[^\\p{L}\\p{M}\\p{N} ]"), " ")
-            .replace(Regex("\\s+"), " ").trim()
-
-        if (t.contains("camera")) {
-            if (Regex("\\b(no|not|dont|off|stop|close|without|venda)\\b").containsMatchIn(t)) {
-                setCamera(false)
-                return
-            }
-            if (Regex("\\b(respect|look|see|use|on|open|watch|paaru)\\b").containsMatchIn(t)) {
-                setCamera(true)
-                return
-            }
-        }
-
-        val filler = setOf("bro", "please", "hey", "robot", "now", "go", "move", "turn", "to", "the")
-        val cmd = t.split(" ").filter { it !in filler }.joinToString(" ")
-        val words = cmd.split(" ")
-        if (words.all { it in setOf("stop", "halt", "nillu", "ruko") }) {
-            stopMove()
-            log("ACT  stop", K_ACT)
-            return
-        }
-        if (words.any { it == "stop" }) {
-            stopMove()
-        }
-        val action = when (cmd) {
-            "forward", "front", "straight", "come", "come here" -> "forward"
-            "back", "backward", "backwards", "reverse" -> "backward"
-            "left" -> "left"
-            "right" -> "right"
-            "spin left" -> "spin_left"
-            "spin right" -> "spin_right"
-            else -> null
-        }
-        // In camera mode the AI checks the path before moving.
-        if (action != null && !cameraMode) {
-            startMove(action, 60, 1500)
-            return
-        }
-        dispatch(Ev.Heard(raw))
+    /** Nothing is programmed here: every sentence goes to the AI. */
+    private fun onHeard(text: String) {
+        log("HEARD  \"$text\"", K_IN)
+        heardAt = SystemClock.elapsedRealtime()
+        dispatch(Ev.Heard(text))
     }
 
     // ================= on-screen answer ===================================
