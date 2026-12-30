@@ -1,158 +1,245 @@
 package com.teamrizz.campuswhellie
 
+import android.annotation.SuppressLint
 import android.content.Context
-import android.content.Intent
-import android.media.AudioManager
-import android.os.Build
-import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
+import org.json.JSONObject
+import org.vosk.Model
+import org.vosk.Recognizer
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sqrt
 
 /**
- * The phone's own speech recogniser: words appear while you are still talking, nothing is
- * uploaded by this app, and it has no daily limit. Call everything on the main thread.
+ * The robot's own ears. The microphone is opened once and stays open, so there are no beeps.
+ * An offline neural model (Vosk) inside the app turns sound into words while you speak.
+ * For languages it does not know, a sentence is cut out by loudness and sent to Whisper.
+ * All callbacks arrive on the listening thread.
  */
 class Ears(
-    private val ctx: Context,
+    private val app: Context,
     private val onPartial: (String) -> Unit,
-    private val onFinal: (String) -> Unit,
-    private val onActive: (Boolean) -> Unit,
-    private val onBroken: (String) -> Unit,
+    private val onSentence: (draft: String, wav: ByteArray) -> Unit,
+    private val onLevel: (Float) -> Unit,
+    private val onLog: (String) -> Unit,
 ) {
-    private val main = Handler(Looper.getMainLooper())
-    private val audio = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-    private var recognizer: SpeechRecognizer? = null
-    private var onDevice = Build.VERSION.SDK_INT >= 31 && SpeechRecognizer.isOnDeviceRecognitionAvailable(ctx)
-    private var wanted = false
-    private var session = 0
-    private var errors = 0
-    private var muted = false
+    /** True while the robot is speaking, so it does not hear itself. */
+    @Volatile var deaf = false
+    @Volatile private var running = false
 
-    private val restart = Runnable { begin() }
-    private val unmute = Runnable { mute(false) }
-
-    fun listen() {
-        if (wanted) return
-        wanted = true
-        schedule(0)
+    fun start() {
+        if (running) return
+        running = true
+        Thread({ run() }, "ears").start()
     }
 
-    fun pause() {
-        wanted = false
-        session++
-        main.removeCallbacks(restart)
-        runCatching { recognizer?.cancel() }
-        main.removeCallbacks(unmute)
-        mute(false)
-        onActive(false)
+    fun stop() {
+        running = false
     }
 
-    fun close() {
-        pause()
-        runCatching { recognizer?.destroy() }
-        recognizer = null
-    }
-
-    private fun schedule(ms: Long) {
-        main.removeCallbacks(restart)
-        main.postDelayed(restart, ms)
-    }
-
-    private fun create(): SpeechRecognizer? = when {
-        onDevice && Build.VERSION.SDK_INT >= 31 -> SpeechRecognizer.createOnDeviceSpeechRecognizer(ctx)
-        SpeechRecognizer.isRecognitionAvailable(ctx) -> SpeechRecognizer.createSpeechRecognizer(ctx)
-        else -> null
-    }
-
-    private fun begin() {
-        if (!wanted) return
-        val r = recognizer ?: create()?.also { recognizer = it }
-        if (r == null) {
-            wanted = false
-            return onBroken("This phone has no speech recogniser")
-        }
-        val mine = ++session
-        r.setRecognitionListener(object : RecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) {}
-            override fun onBeginningOfSpeech() {
-                if (mine == session) onActive(true)
+    private fun run() {
+        var rec: AudioRecord? = null
+        var vosk: Recognizer? = null
+        var noise: NoiseSuppressor? = null
+        var gain: AutomaticGainControl? = null
+        try {
+            vosk = loadVosk()
+            rec = openMic() ?: return onLog("Microphone could not start. Check the permission.")
+            if (NoiseSuppressor.isAvailable()) {
+                noise = NoiseSuppressor.create(rec.audioSessionId)?.also { it.setEnabled(true) }
             }
-            override fun onRmsChanged(rmsdB: Float) {}
-            override fun onBufferReceived(buffer: ByteArray?) {}
-            override fun onEndOfSpeech() {
-                if (mine == session) onActive(false)
+            if (AutomaticGainControl.isAvailable()) {
+                gain = AutomaticGainControl.create(rec.audioSessionId)?.also { it.setEnabled(true) }
             }
-            override fun onEvent(eventType: Int, params: Bundle?) {}
-
-            override fun onPartialResults(partialResults: Bundle?) {
-                if (mine != session) return
-                first(partialResults)?.let(onPartial)
-            }
-
-            override fun onResults(results: Bundle?) {
-                if (mine != session) return
-                errors = 0
-                session++
-                onActive(false)
-                schedule(60)
-                first(results)?.let(onFinal)
-            }
-
-            override fun onError(error: Int) {
-                if (mine == session) failed(error)
-            }
-        })
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-            .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            .putExtra(RecognizerIntent.EXTRA_LANGUAGE, Store.voiceLang)
-            .putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 600)
-        // hide the start beep
-        mute(true)
-        main.removeCallbacks(unmute)
-        main.postDelayed(unmute, 500)
-        runCatching { r.startListening(intent) }.onFailure { failed(SpeechRecognizer.ERROR_CLIENT) }
+            rec.startRecording()
+            onLog(if (vosk != null) "Own ears ready (offline)" else "Own ears ready (Whisper)")
+            listen(rec, vosk)
+        } catch (e: Throwable) { // a missing native library is an Error, not an Exception
+            onLog("Ears failed: ${e.message}")
+        } finally {
+            runCatching { rec?.stop() }
+            rec?.release()
+            noise?.release()
+            gain?.release()
+            vosk?.close()
+            running = false
+        }
     }
 
-    private fun first(b: Bundle?): String? =
-        b?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.takeIf { it.isNotBlank() }
-
-    private fun failed(error: Int) {
-        session++
-        onActive(false)
-        // silence is normal
-        if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
-            errors = 0
-            return schedule(100)
+    @SuppressLint("MissingPermission")
+    private fun openMic(): AudioRecord? {
+        val min = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        for (source in intArrayOf(MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC)) {
+            val r = AudioRecord(
+                source, RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, max(min * 2, RATE * 2),
+            )
+            if (r.state == AudioRecord.STATE_INITIALIZED) return r
+            r.release()
         }
-        if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
-            wanted = false
-            return onBroken("Microphone permission is missing")
-        }
-        errors++
-        runCatching { recognizer?.destroy() }
-        recognizer = null
-        // 12 / 13 = the offline language pack is missing: use the normal recogniser
-        if (onDevice && (error == 12 || error == 13 || errors >= 3)) {
-            onDevice = false
-            errors = 0
-        }
-        if (errors >= 8) {
-            wanted = false
-            return onBroken("Speech recogniser keeps failing (error $error)")
-        }
-        schedule(300L * errors)
+        return null
     }
 
-    private fun mute(on: Boolean) {
-        if (on == muted) return
-        muted = on
-        val way = if (on) AudioManager.ADJUST_MUTE else AudioManager.ADJUST_UNMUTE
-        for (stream in intArrayOf(AudioManager.STREAM_SYSTEM, AudioManager.STREAM_MUSIC)) {
-            runCatching { audio.adjustStreamVolume(stream, way, 0) }
+    private fun listen(rec: AudioRecord, vosk: Recognizer?) {
+        val frame = ShortArray(FRAME)
+        val before = ArrayDeque<ShortArray>() // the moment before speech starts
+        val speech = ArrayList<ShortArray>()
+        var floor = 200.0
+        var loud = 0
+        var quiet = 0
+        var talking = false
+        var partial = ""
+        var same = 0
+        var tick = 0
+
+        fun reset() {
+            speech.clear()
+            before.clear()
+            loud = 0
+            quiet = 0
+            talking = false
+            partial = ""
+            same = 0
         }
+
+        fun deliver(draft: String) {
+            if (draft !in JUNK && speech.isNotEmpty()) onSentence(draft, wav(speech))
+            reset()
+        }
+
+        var wasDeaf = false
+        while (running) {
+            val n = rec.read(frame, 0, FRAME)
+            if (n < 0) {
+                onLog("Microphone read error $n")
+                return
+            }
+            if (n == 0) continue
+            if (deaf) {
+                if (!wasDeaf) {
+                    vosk?.reset()
+                    reset()
+                    onLevel(0f)
+                }
+                wasDeaf = true
+                continue
+            }
+            wasDeaf = false
+
+            var sum = 0.0
+            for (i in 0 until n) sum += frame[i].toDouble() * frame[i]
+            val rms = sqrt(sum / n)
+            if (++tick % 3 == 0) onLevel(min(1f, (rms / 4000.0).toFloat()))
+            val isLoud = rms > max(floor * 2.2, 220.0)
+            if (!isLoud) floor = floor * 0.97 + rms * 0.03
+
+            val copy = frame.copyOf(n)
+            if (talking || partial.isNotEmpty()) speech.add(copy)
+            else {
+                before.addLast(copy)
+                if (before.size > 12) before.removeFirst()
+            }
+
+            if (vosk != null) {
+                if (vosk.acceptWaveForm(frame, n)) {
+                    val text = JSONObject(vosk.result).optString("text").trim()
+                    if (text.isNotEmpty()) deliver(text) else reset()
+                    continue
+                }
+                val now = JSONObject(vosk.partialResult).optString("partial").trim()
+                if (now.isNotEmpty() && now != partial) {
+                    if (speech.isEmpty()) speech.addAll(before)
+                    partial = now
+                    same = 0
+                    onPartial(now)
+                } else if (partial.isNotEmpty()) {
+                    same++
+                    if (isLoud) quiet = 0 else quiet++
+                    // about 0.6 s of silence, or words that stopped changing in a noisy room
+                    if ((quiet >= 6 && same >= 6) || same >= 18 || speech.size >= MAX_FRAMES) {
+                        val text = JSONObject(vosk.finalResult).optString("text").trim()
+                        deliver(text.ifEmpty { partial })
+                    }
+                }
+            } else {
+                if (!talking) {
+                    loud = if (isLoud) loud + 1 else 0
+                    if (loud >= 2) {
+                        talking = true
+                        speech.addAll(before)
+                        quiet = 0
+                    }
+                } else {
+                    quiet = if (isLoud) 0 else quiet + 1
+                    if (quiet >= 7 || speech.size >= MAX_FRAMES) {
+                        if (speech.size - quiet >= 5) deliver("") else reset()
+                    }
+                }
+            }
+        }
+    }
+
+    /** The bundled model is Indian English. Other languages go to Whisper. */
+    private fun loadVosk(): Recognizer? {
+        if (!Store.voiceLang.startsWith("en")) return null
+        return try {
+            val model = shared ?: Model(unpack().absolutePath).also { shared = it }
+            Recognizer(model, RATE.toFloat())
+        } catch (e: Throwable) {
+            onLog("Offline model unavailable: ${e.message}")
+            null
+        }
+    }
+
+    /** Copies the model out of the APK the first time. */
+    private fun unpack(): File {
+        val target = File(app.filesDir, "ears-en-in")
+        val done = File(target, ".done")
+        if (done.exists()) return target
+        onLog("Preparing ears (first time only)...")
+        target.deleteRecursively()
+        fun copy(path: String, out: File) {
+            val children = app.assets.list(path).orEmpty()
+            if (children.isEmpty()) {
+                out.parentFile?.mkdirs()
+                app.assets.open(path).use { input -> out.outputStream().use { input.copyTo(it) } }
+            } else {
+                children.forEach { copy("$path/$it", File(out, it)) }
+            }
+        }
+        copy("model", target)
+        done.createNewFile()
+        return target
+    }
+
+    private fun wav(chunks: List<ShortArray>): ByteArray {
+        val bytes = chunks.sumOf { it.size } * 2
+        val h = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+        h.put("RIFF".toByteArray()).putInt(36 + bytes).put("WAVEfmt ".toByteArray())
+        h.putInt(16).putShort(1).putShort(1).putInt(RATE).putInt(RATE * 2).putShort(2).putShort(16)
+        h.put("data".toByteArray()).putInt(bytes)
+        val out = ByteArrayOutputStream(44 + bytes)
+        out.write(h.array())
+        for (c in chunks) {
+            val b = ByteBuffer.allocate(c.size * 2).order(ByteOrder.LITTLE_ENDIAN)
+            c.forEach { b.putShort(it) }
+            out.write(b.array())
+        }
+        return out.toByteArray()
+    }
+
+    private companion object {
+        const val RATE = 16000
+        const val FRAME = 1600 // 0.1 s
+        const val MAX_FRAMES = 150 // 15 s
+        val JUNK = setOf("the", "a", "huh", "hm", "uh", "um")
+        @Volatile var shared: Model? = null
     }
 }

@@ -70,6 +70,8 @@ class Brain(private val app: Context, val eyes: EyeState) {
         private set
     var speedInfo by mutableStateOf("")
         private set
+    var level by mutableStateOf(0f)
+        private set
 
     private var nextId = 0L
     private fun log(text: String, kind: Int = K_SYS) {
@@ -84,8 +86,7 @@ class Brain(private val app: Context, val eyes: EyeState) {
     private var mouth: Mouth? = null
     private var vision: Vision? = null
     private var ears: Ears? = null
-    private var whisperMic: VoiceListener? = null
-    private val clips = Channel<ByteArray>(2, BufferOverflow.DROP_OLDEST)
+    private val clips = Channel<Pair<String, ByteArray>>(2, BufferOverflow.DROP_OLDEST)
 
     private var thought: Job? = null
     private var reopen: Job? = null
@@ -94,7 +95,7 @@ class Brain(private val app: Context, val eyes: EyeState) {
     fun start(owner: LifecycleOwner) {
         vision = Vision(app, owner) { log(it) }
         mouth = Mouth(app, scope, onStart = ::deafen, onIdle = ::hearAgain, log = { log(it, K_ERR) })
-        if (Store.phoneEars) startPhoneEars() else startWhisperEars()
+        startEars()
 
         log("Memory: ${memory.facts.size} facts, ${memory.chat.size / 2} recent exchanges")
         log("Brain: ${router.routes().size} free models ready")
@@ -118,8 +119,7 @@ class Brain(private val app: Context, val eyes: EyeState) {
 
     fun stop() {
         body.stop()
-        ears?.close()
-        whisperMic?.stop()
+        ears?.stop()
         mouth?.close()
         vision?.close()
         clips.close()
@@ -137,45 +137,37 @@ class Brain(private val app: Context, val eyes: EyeState) {
 
     // ---------------------------------------------------------------- ears
 
-    private fun startPhoneEars() {
+    private fun startEars() {
         ears = Ears(
             app,
             onPartial = { p ->
-                heard = p
-                // stop must not wait for the end of the sentence
-                if (body.moving != "stopped" && DriveWords.match(p)?.action == "stop") body.stop()
+                scope.launch {
+                    heard = p
+                    eyes.listening = true
+                    // stop must not wait for the end of the sentence
+                    if (body.moving != "stopped" && DriveWords.match(p)?.action == "stop") body.stop()
+                }
             },
-            onFinal = ::onHeard,
-            onActive = { eyes.listening = it },
-            onBroken = { why ->
-                log("$why. Switching to Whisper ears.", K_ERR)
-                ears?.close()
-                ears = null
-                startWhisperEars()
-            },
-        ).also { it.listen() }
-    }
-
-    private fun startWhisperEars() {
-        val mic = VoiceListener(
-            onSpeech = { on -> scope.launch { eyes.listening = on } },
-            onSentence = { clips.trySend(it) },
-            onFail = { msg -> scope.launch { log(msg, K_ERR) } },
-        )
-        whisperMic = mic
-        mic.start()
+            onSentence = { draft, wav -> clips.trySend(draft to wav) },
+            onLevel = { v -> scope.launch { level = v } },
+            onLog = { msg -> scope.launch { log(msg) } },
+        ).also { it.start() }
         scope.launch {
-            for (clip in clips) {
-                val text = router.whisper(clip)
-                if (!text.isNullOrBlank()) onHeard(text)
+            for ((draft, wav) in clips) {
+                eyes.listening = false
+                // drive words act at once; other speech gets a sharper second listen if possible
+                val quick = draft.isNotEmpty() && Store.reflex && DriveWords.match(draft) != null
+                val better = if (!quick && (Store.sharpEars || draft.isEmpty())) router.whisper(wav) else null
+                val text = if (better.isNullOrBlank()) draft else better
+                if (text.isNotBlank()) onHeard(text)
             }
         }
     }
 
     private fun deafen() {
         reopen?.cancel()
-        ears?.pause()
-        whisperMic?.muted = true
+        ears?.deaf = true
+        level = 0f
         eyes.listening = false
         eyes.speaking = true
         status = "Speaking"
@@ -188,8 +180,7 @@ class Brain(private val app: Context, val eyes: EyeState) {
         reopen?.cancel()
         reopen = scope.launch {
             delay(220) // let the speaker go silent
-            ears?.listen()
-            whisperMic?.muted = false
+            ears?.deaf = false
             delay(6000)
             if (mouth?.talking != true) subtitle = ""
         }

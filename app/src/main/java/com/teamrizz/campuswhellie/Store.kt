@@ -42,9 +42,9 @@ object Store {
         get() = get("ownerName", "")
         set(v) = put("ownerName", v.trim())
 
-    var phoneEars: Boolean
-        get() = sp.getBoolean("phoneEars", true)
-        set(v) = sp.edit().putBoolean("phoneEars", v).apply()
+    var sharpEars: Boolean
+        get() = sp.getBoolean("sharpEars", true)
+        set(v) = sp.edit().putBoolean("sharpEars", v).apply()
 
     var reflex: Boolean
         get() = sp.getBoolean("reflex", true)

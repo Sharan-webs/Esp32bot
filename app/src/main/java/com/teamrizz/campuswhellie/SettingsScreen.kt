@@ -207,7 +207,7 @@ private fun BrainSettings() {
             Store.voiceLang = it
             Store.voiceName = ""
         })
-        Toggle("Instant ears", "Phone speech recognition. Off = Groq Whisper (slower, has limits).", Store.phoneEars) { Store.phoneEars = it }
+        Toggle("Sharper hearing", "Double-checks your words with Groq Whisper. Off = fully offline and quicker.", Store.sharpEars) { Store.sharpEars = it }
         Toggle("Instant drive words", "\"Come\", \"back\", \"stop\" move the wheels without waiting for the AI.", Store.reflex) { Store.reflex = it }
         Toggle("Body gestures", "Small wheel nods and dances. Keep off if the robot is on a table.", Store.gestures) { Store.gestures = it }
         Toggle("Speaks on its own", "Says something after 2 quiet minutes. Uses free quota.", Store.curious) { Store.curious = it }

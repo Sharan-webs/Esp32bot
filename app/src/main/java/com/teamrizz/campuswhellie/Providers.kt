@@ -259,12 +259,11 @@ class AiRouter(private val log: (String) -> Unit) {
         }
     }
 
-    /** Backup ears: Groq Whisper, used only when the phone's own recogniser is not used. */
+    private var whisperRest = 0L
+
+    /** Optional sharper second listen with Groq Whisper. Null means use the offline words. */
     suspend fun whisper(wav: ByteArray): String? = withContext(Dispatchers.IO) {
-        if (Store.key(Provider.GROQ).isBlank()) {
-            log("Whisper ears need a Groq key")
-            return@withContext null
-        }
+        if (Store.key(Provider.GROQ).isBlank() || now() < whisperRest) return@withContext null
         try {
             val body = MultipartBody.Builder().setType(MultipartBody.FORM)
                 .addFormDataPart("model", "whisper-large-v3-turbo")
@@ -276,13 +275,16 @@ class AiRouter(private val log: (String) -> Unit) {
                 .header("Authorization", "Bearer ${Store.key(Provider.GROQ)}")
                 .post(body)
                 .build()
-            http.newCall(req).execute().use { r ->
+            val quick = http.newBuilder().callTimeout(4, TimeUnit.SECONDS).build()
+            quick.newCall(req).execute().use { r ->
                 val txt = r.body?.string().orEmpty()
                 if (!r.isSuccessful) throw failure(r.code, r.header("retry-after"), txt)
                 JSONObject(txt).optString("text").trim()
             }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
+            val limit = (e as? HttpFail)?.takeIf { it.code == 429 }
+            whisperRest = now() + (limit?.retryAfterSec ?: if (limit != null) 600 else 20) * 1000L
             log("Whisper: ${e.message?.take(100)}")
             null
         }

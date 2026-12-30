@@ -3,7 +3,8 @@
 A phone on a four-wheel ESP32 car, with a humanoid-style brain.
 
 ## What is new
-* **Instant ears**: the phone's speech recogniser shows words while you speak (Whisper is the backup).
+* **Own ears**: an always-open mic and an offline model (Vosk, Indian English) inside the app. No beeps. Groq Whisper optionally double-checks.
+  Other languages (for example ta-IN) need a Groq key.
 * **Talks while thinking**: each sentence is spoken as soon as the model writes it.
 * **Many free models**: Groq, Gemini, Cerebras, OpenRouter and your own LLM. A slow model gets a second one racing it.
 * **Memory**: recent chat, lasting facts, a diary, and the driven path ("go back the way you came").

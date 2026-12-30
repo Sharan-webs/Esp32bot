@@ -1,3 +1,6 @@
+import java.io.File
+import java.net.URI
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -11,8 +14,9 @@ android {
         applicationId = "com.teamrizz.campuswhellie"
         minSdk = 26
         targetSdk = 34
-        versionCode = 5
-        versionName = "5.0"
+        versionCode = 6
+        versionName = "6.0"
+        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
 
     // one fixed debug key, so each new build installs over the last one
@@ -52,7 +56,32 @@ android {
     }
 }
 
+// downloads the offline listening model (about 36 MB) once, while building
+val fetchEarsModel by tasks.registering {
+    val name = "vosk-model-small-en-in-0.4"
+    val assets = file("src/main/assets/model")
+    val zip = layout.buildDirectory.file("$name.zip").get().asFile
+    onlyIf { !File(assets, "ready").exists() }
+    doLast {
+        zip.parentFile.mkdirs()
+        URI("https://alphacephei.com/vosk/models/$name.zip").toURL().openStream().use { input ->
+            zip.outputStream().use { input.copyTo(it) }
+        }
+        delete(assets)
+        copy {
+            from(zipTree(zip))
+            into(assets)
+            eachFile { path = path.substringAfter('/') }
+            includeEmptyDirs = false
+        }
+        File(assets, "ready").writeText(name)
+    }
+}
+tasks.named("preBuild") { dependsOn(fetchEarsModel) }
+
 dependencies {
+    implementation("net.java.dev.jna:jna:5.13.0@aar")
+    implementation("com.alphacephei:vosk-android:0.3.75@aar")
     implementation(platform("androidx.compose:compose-bom:2024.06.00"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")

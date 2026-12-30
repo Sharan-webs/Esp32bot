@@ -11,6 +11,8 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -94,6 +96,17 @@ fun AiScreen(terminal: Boolean, onExit: () -> Unit) {
             fontSize = 11.sp,
             letterSpacing = 3.sp,
             modifier = Modifier.align(Alignment.TopEnd).padding(16.dp),
+        )
+
+        // moves with your voice, so you can see that it hears you
+        Box(
+            Modifier
+                .align(Alignment.TopStart)
+                .padding(18.dp)
+                .width((8 + 120 * brain.level).dp)
+                .height(6.dp)
+                .clip(RoundedCornerShape(50))
+                .background(Palette.Accent),
         )
 
         Column(
