@@ -1,14 +1,9 @@
 package com.teamrizz.campuswhellie
 
 import android.content.Context
-import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Matrix
-import android.os.Bundle
 import android.os.SystemClock
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Base64
@@ -27,6 +22,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -79,9 +75,9 @@ class AiEngine(
         data class Obstacle(val cm: Int) : Ev
     }
 
-    private val events = Channel<Ev>(Channel.UNLIMITED)
-    private var pending = 0
-    private var busy = false
+    private var aiJob: Job? = null
+    private var cameraMode = false // words only until the person asks for the camera
+    private var owner: LifecycleOwner? = null
     private var active = false
     private var lastObs = 0L
 
@@ -98,8 +94,12 @@ class AiEngine(
     private var ttsReady = false
     private var speaking = false
     private var speakDeadline = 0L
-    private var recognizer: SpeechRecognizer? = null
-    private var listenJob: Job? = null
+    private val sentences = Channel<ByteArray>(4, BufferOverflow.DROP_OLDEST)
+    private val mic = VoiceListener(
+        onSpeech = { on -> scope.launch { eyes.listening = on } },
+        onSentence = { sentences.trySend(it) },
+        onFail = { msg -> scope.launch { log(msg, K_ERR) } },
+    )
     private var textJob: Job? = null
 
     // ---- driving --------------------------------------------------------
@@ -111,7 +111,8 @@ class AiEngine(
         log("CampusWhellie engine booting...")
         loadMemory()
         initTts()
-        startCamera(owner)
+        this.owner = owner
+        log("Mode: words only. Say \"look at camera\" to use the camera.")
         scope.launch {
             val ok = BtLink.ensureConnected(app)
             if (ok) log("ESP32 link: connected") else log("ESP32 link: not connected (Settings > Connect with ESP32)", K_ERR)
@@ -121,44 +122,39 @@ class AiEngine(
                 if (l.startsWith("OBS")) {
                     stopMove()
                     log("ESP32 sensor: obstacle ${l.substringAfter(',', "?")} cm", K_ACT)
-                    enqueue(Ev.Obstacle(l.substringAfter(',', "0").toIntOrNull() ?: 0))
+                    dispatch(Ev.Obstacle(l.substringAfter(',', "0").toIntOrNull() ?: 0))
                 }
             }
         }
         if (!router.hasAnyKey()) log("No API key saved. Open Settings > AI engine.", K_ERR)
-        scope.launch { worker() }
+        scope.launch { transcriber() }
         scope.launch { ticker() }
         scope.launch {
             delay(1200)
-            startListening()
+            mic.start()
         }
     }
 
     fun stop() {
         active = false
         stopMove()
-        listenJob?.cancel()
+        mic.stop()
+        aiJob?.cancel()
         textJob?.cancel()
-        runCatching { recognizer?.destroy() }
-        recognizer = null
         runCatching { tts?.stop() }
         runCatching { tts?.shutdown() }
         runCatching { cameraProvider?.unbindAll() }
         analysisExecutor.shutdown()
-        events.close()
+        sentences.close()
         scope.cancel()
     }
 
     // ================= event loop =========================================
 
-    private fun enqueue(ev: Ev) {
-        pending++
-        events.trySend(ev)
-    }
-
-    private suspend fun worker() {
-        for (ev in events) {
-            busy = true
+    /** The newest event always wins: an older AI answer still on the way is thrown away. */
+    private fun dispatch(ev: Ev) {
+        aiJob?.cancel()
+        aiJob = scope.launch {
             try {
                 handle(ev)
             } catch (e: CancellationException) {
@@ -166,8 +162,6 @@ class AiEngine(
             } catch (e: Exception) {
                 log("ERR ${e.message}", K_ERR)
             }
-            busy = false
-            pending--
             lastObs = SystemClock.elapsedRealtime()
         }
     }
@@ -182,14 +176,14 @@ class AiEngine(
                 lastBeat = now
                 val mic = if (eyes.listening) "hearing" else "listening"
                 val bt = if (BtLink.isConnected()) "connected" else "offline"
-                log("SYS  cam ${if (cameraProvider != null) "on" else "off"} | mic $mic | esp32 $bt")
+                log("SYS  cam ${if (cameraMode) "on" else "off"} | mic $mic | esp32 $bt")
             }
-            if (!router.hasAnyKey() || busy || speaking || pending > 0) continue
+            if (!cameraMode || !router.hasAnyKey() || aiJob?.isActive == true || speaking) continue
             val moving = currentMove != "stopped"
             val gap = if (moving) 2200L else 20_000L
             if (now - lastObs >= gap) {
                 lastObs = now
-                enqueue(Ev.Observe(moving))
+                dispatch(Ev.Observe(moving))
             }
         }
     }
@@ -205,9 +199,12 @@ class AiEngine(
             is Ev.Obstacle -> "Your distance sensor stopped you: obstacle at ${ev.cm} cm. Tell the person and decide what to do."
         }
         if (ev !is Ev.Observe) eyes.setEmotion("thinking", 8000L)
-        val frame = captureFrame()
-        val prompt = "[STATE] $state\n[EVENT] $event\n" +
-            if (frame == null) "(camera frame unavailable)" else "(camera frame attached)"
+        val frame = if (cameraMode) captureFrame() else null
+        val prompt = "[STATE] $state; camera_mode=${if (cameraMode) "on" else "off"}\n[EVENT] $event\n" + when {
+            !cameraMode -> "(words only: no camera. Obey the words.)"
+            frame == null -> "(camera frame unavailable)"
+            else -> "(camera frame attached)"
+        }
         val reply = router.ask(history.toList(), prompt, frame)
         if (reply == null) {
             if (ev is Ev.Heard) {
@@ -320,6 +317,7 @@ class AiEngine(
         future.addListener({
             try {
                 val provider = future.get()
+                if (!cameraMode || !active) return@addListener
                 cameraProvider = provider
                 val analysis = ImageAnalysis.Builder()
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
@@ -413,7 +411,7 @@ class AiEngine(
         speaking = true
         eyes.speaking = true
         speakDeadline = SystemClock.elapsedRealtime() + 4000L + text.length * 90L
-        runCatching { recognizer?.cancel() }
+        mic.muted = true
         tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "u${nextId++}")
     }
 
@@ -421,98 +419,92 @@ class AiEngine(
         if (!speaking) return
         speaking = false
         eyes.speaking = false
-        scheduleListen(300)
+        scope.launch {
+            delay(300) // let the speaker echo die
+            if (!speaking) mic.muted = false
+        }
     }
 
     // ================= speech in ==========================================
 
-    private fun scheduleListen(ms: Long) {
-        listenJob?.cancel()
-        listenJob = scope.launch {
-            delay(ms)
-            startListening()
-        }
-    }
-
-    private fun startListening() {
-        if (!active || speaking) return
-        if (!SpeechRecognizer.isRecognitionAvailable(app)) {
-            log("Speech recognition not available. Install or enable the Google app.", K_ERR)
-            return
-        }
-        if (recognizer == null) {
-            recognizer = SpeechRecognizer.createSpeechRecognizer(app).apply { setRecognitionListener(listener) }
-        }
-        val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Store.voiceLang)
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, app.packageName)
-        }
-        try {
-            recognizer?.startListening(i)
-        } catch (e: Exception) {
-            log("Mic error: ${e.message}", K_ERR)
-            runCatching { recognizer?.destroy() }
-            recognizer = null
-            scheduleListen(1500)
-        }
-    }
-
-    private fun onHeard(text: String) {
-        log("HEARD  \"$text\"", K_IN)
-        if (currentMove != "stopped") {
-            stopMove()
-            log("ACT  stop (heard you)", K_ACT)
-        }
-        enqueue(Ev.Heard(text))
-    }
-
-    private val listener = object : RecognitionListener {
-        override fun onReadyForSpeech(params: Bundle?) {}
-        override fun onBeginningOfSpeech() {
-            eyes.listening = true
-        }
-
-        override fun onRmsChanged(rmsdB: Float) {}
-        override fun onBufferReceived(buffer: ByteArray?) {}
-        override fun onEndOfSpeech() {
-            eyes.listening = false
-        }
-
-        override fun onError(error: Int) {
-            eyes.listening = false
+    private suspend fun transcriber() {
+        for (audio in sentences) {
+            liveHeard = "..."
+            val text = router.hear(audio)
             liveHeard = ""
-            when (error) {
-                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
-                    log("Microphone permission is missing", K_ERR)
-                SpeechRecognizer.ERROR_RECOGNIZER_BUSY, SpeechRecognizer.ERROR_CLIENT -> {
-                    runCatching { recognizer?.destroy() }
-                    recognizer = null
-                    scheduleListen(900)
-                }
-                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> scheduleListen(150)
-                else -> scheduleListen(800)
+            if (!text.isNullOrBlank()) onHeard(text)
+        }
+    }
+
+    /** Tap on the screen: stop at once, without waiting for the voice. */
+    fun emergencyStop() {
+        aiJob?.cancel()
+        stopMove()
+        runCatching { tts?.stop() }
+        speakingDone()
+        log("ACT  stop (screen tap)", K_ACT)
+    }
+
+    private fun setCamera(on: Boolean) {
+        cameraMode = on
+        if (on) {
+            owner?.let { startCamera(it) }
+        } else {
+            runCatching { cameraProvider?.unbindAll() }
+            cameraProvider = null
+            frameB64 = null
+        }
+        log("Camera mode ${if (on) "ON" else "OFF"}", K_ACT)
+        speak(if (on) "Camera on." else "Camera off. Words only.", "en-IN")
+    }
+
+    /** Words first: simple commands run here instantly, everything else goes to the AI. */
+    private fun onHeard(raw: String) {
+        log("HEARD  \"$raw\"", K_IN)
+        aiJob?.cancel()
+        if (currentMove != "stopped") stopMove()
+
+        val t = raw.lowercase().replace("'", "")
+            .replace(Regex("[^\\p{L}\\p{M}\\p{N} ]"), " ")
+            .replace(Regex("\\s+"), " ").trim()
+
+        if (t.contains("camera")) {
+            if (Regex("\\b(no|not|dont|off|stop|close|without|venda)\\b").containsMatchIn(t)) {
+                setCamera(false)
+                return
+            }
+            if (Regex("\\b(respect|look|see|use|on|open|watch|paaru)\\b").containsMatchIn(t)) {
+                setCamera(true)
+                return
             }
         }
 
-        override fun onResults(results: Bundle?) {
-            eyes.listening = false
-            liveHeard = ""
-            val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                ?.firstOrNull()?.trim().orEmpty()
-            if (text.isNotBlank()) onHeard(text)
-            scheduleListen(200)
+        val filler = setOf("bro", "please", "hey", "robot", "now", "go", "move", "turn", "to", "the")
+        val cmd = t.split(" ").filter { it !in filler }.joinToString(" ")
+        val words = cmd.split(" ")
+        if (words.all { it in setOf("stop", "halt", "nillu", "ruko") }) {
+            stopMove()
+            log("ACT  stop", K_ACT)
+            return
         }
-
-        override fun onPartialResults(partialResults: Bundle?) {
-            val t = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                ?.firstOrNull()?.trim().orEmpty()
-            if (t.isNotBlank()) liveHeard = t
+        if (words.any { it == "stop" }) {
+            stopMove()
         }
-
-        override fun onEvent(eventType: Int, params: Bundle?) {}
+        val action = when (cmd) {
+            "forward", "front", "straight", "come", "come here" -> "forward"
+            "back", "backward", "backwards", "reverse" -> "backward"
+            "left" -> "left"
+            "right" -> "right"
+            "spin left" -> "spin_left"
+            "spin right" -> "spin_right"
+            else -> null
+        }
+        // In camera mode the AI checks the path before moving.
+        if (action != null && !cameraMode) {
+            startMove(action, 60, 1500)
+            return
+        }
+        dispatch(Ev.Heard(raw))
     }
 
     // ================= on-screen answer ===================================

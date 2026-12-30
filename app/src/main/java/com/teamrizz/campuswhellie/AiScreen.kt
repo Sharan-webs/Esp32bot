@@ -92,7 +92,7 @@ fun AiScreen(terminal: Boolean, onExit: () -> Unit) {
         Modifier
             .fillMaxSize()
             .background(Color.Black)
-            .pointerInput(Unit) { detectTapGestures(onLongPress = { menu = true }) },
+            .pointerInput(Unit) { detectTapGestures(onTap = { engine.emergencyStop() }, onLongPress = { menu = true }) },
     ) {
         if (terminal) TerminalLayer(engine)
 

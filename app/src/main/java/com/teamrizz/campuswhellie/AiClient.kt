@@ -1,10 +1,13 @@
 package com.teamrizz.campuswhellie
 
 import android.os.SystemClock
+import android.util.Base64
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -33,11 +36,14 @@ data class AiReply(
 
 class ProviderException(val code: Int, message: String, val retryAfterSec: Int? = null) : IOException(message)
 
-const val SYSTEM_PROMPT = """You are CampusWhellie, a friendly campus-monitoring robot built by Team Rizz. You are a small 4-wheel robot. Your head is an Android phone: its screen shows your two eyes, its camera is your vision (an image is attached when available), its microphone gives you what people say as text, and its speaker is your voice. You can drive your wheels through an ESP32.
+const val SYSTEM_PROMPT = """You are CampusWhellie, a friendly campus-monitoring robot built by Team Rizz. You are a small 4-wheel robot. Your head is an Android phone: its screen shows your two eyes, its camera is your vision ONLY when camera_mode=on, its microphone gives you what people say as text, and its speaker is your voice. You can drive your wheels through an ESP32.
 
 You help students: answer questions, explain topics simply, give campus help, and chat naturally like a human. Reply in the language the person uses (English, Tamil, Hindi, ...). Keep spoken replies short (1-3 sentences) unless asked for detail.
 
-You decide everything yourself: what to say, how to move, which emotion to show and where to look. Reply with ONE JSON object and nothing else:
+FIRST PRIORITY: the person's words. Do exactly what they ask. Never override their words with your own idea.
+When camera_mode=off you cannot see: act only on the words, never mention the camera or what you see, and do not ask to look first.
+
+Reply with ONE JSON object and nothing else:
 {"say":"...","display":false,"action":"none","duration_ms":0,"speed":60,"emotion":"neutral","gaze_x":0.0,"gaze_y":0.0,"lang":"en-IN"}
 
 Fields:
@@ -52,7 +58,7 @@ Fields:
 
 Driving rules:
 - "come" / "come here" means drive forward toward the person in small steps. "go back" means backward. Follow turn requests.
-- SAFETY FIRST. Look at the camera image before you move. If something blocks the path, or a person, pet, wall, stairs or an edge is close (large in the lower part of the image), choose stop, say what you see and ask what to do.
+- SAFETY FIRST. When camera_mode=on, check the camera image before you move. If something blocks the path, or a person, pet, wall, stairs or an edge is close (large in the lower part of the image), choose stop, say what you see and ask what to do.
 - If the state says esp32=disconnected you cannot drive. Say so politely and use action none.
 - While you are moving you get a fresh frame about every 2 seconds. To continue, repeat the same drive action only if the path is clear. Otherwise stop. When the trip is done, stop.
 - On idle look-arounds nobody spoke. Usually stay silent (say "") and just pick a fitting emotion and gaze. Speak up only for something notable, like a person arriving or a hazard.
@@ -148,6 +154,48 @@ object AiClient {
             sb.toString()
         }
 
+    /** Speech to text with Groq Whisper (also understands Tamil and Hindi). */
+    suspend fun groqHear(wav: ByteArray): String = withContext(Dispatchers.IO) {
+        val body = MultipartBody.Builder().setType(MultipartBody.FORM)
+            .addFormDataPart("model", "whisper-large-v3-turbo")
+            .addFormDataPart("language", Store.voiceLang.substringBefore('-'))
+            .addFormDataPart("temperature", "0")
+            .addFormDataPart("response_format", "verbose_json")
+            .addFormDataPart("file", "speech.wav", wav.toRequestBody("audio/wav".toMediaType()))
+            .build()
+        val req = Request.Builder()
+            .url("https://api.groq.com/openai/v1/audio/transcriptions")
+            .header("Authorization", "Bearer ${Store.groqKey}")
+            .post(body)
+            .build()
+        val o = JSONObject(execute(req))
+        val seg = o.optJSONArray("segments")
+        val noise = seg != null && seg.length() > 0 &&
+            (0 until seg.length()).all { seg.getJSONObject(it).optDouble("no_speech_prob", 0.0) > 0.6 }
+        if (noise) "" else o.optString("text", "").trim()
+    }
+
+    /** Backup when there is no Groq key or Groq is resting. */
+    suspend fun geminiHear(wav: ByteArray): String = withContext(Dispatchers.IO) {
+        val parts = JSONArray()
+            .put(JSONObject().put("text", "Write down exactly what is said. Reply with the words only, or nothing if there is no speech."))
+            .put(
+                JSONObject().put(
+                    "inline_data",
+                    JSONObject().put("mime_type", "audio/wav").put("data", Base64.encodeToString(wav, Base64.NO_WRAP)),
+                )
+            )
+        val body = JSONObject().put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
+        val req = Request.Builder()
+            .url("https://generativelanguage.googleapis.com/v1beta/models/${Store.geminiModel}:generateContent")
+            .header("x-goog-api-key", Store.geminiKey)
+            .post(body.toString().toRequestBody(JSON_TYPE))
+            .build()
+        val ps = JSONObject(execute(req)).optJSONArray("candidates")?.optJSONObject(0)
+            ?.optJSONObject("content")?.optJSONArray("parts")
+        if (ps == null) "" else (0 until ps.length()).joinToString("") { ps.getJSONObject(it).optString("text", "") }.trim()
+    }
+
     /** Quick key/model check used by the Settings screen. Throws on failure. */
     suspend fun ping(provider: String) {
         val text = "Settings test. Reply with your JSON object, say hello in three words."
@@ -218,6 +266,29 @@ class AiRouter(private val log: (String) -> Unit) {
     private val cooldown = mutableMapOf("groq" to 0L, "gemini" to 0L)
 
     fun hasAnyKey(): Boolean = Store.groqKey.isNotBlank() || Store.geminiKey.isNotBlank()
+
+    private var hearRest = 0L
+
+    suspend fun hear(wav: ByteArray): String? {
+        if (Store.groqKey.isNotBlank() && SystemClock.elapsedRealtime() >= hearRest) {
+            try {
+                return AiClient.groqHear(wav)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                hearRest = SystemClock.elapsedRealtime() + 20_000L
+                log("Groq hearing failed (${e.message?.take(100)})")
+            }
+        }
+        if (Store.geminiKey.isNotBlank()) {
+            try {
+                return AiClient.geminiHear(wav)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                log("Gemini hearing failed (${e.message?.take(100)})")
+            }
+        }
+        return null
+    }
 
     suspend fun ask(history: List<Turn>, text: String, image: String?): AiReply? {
         repeat(4) {
